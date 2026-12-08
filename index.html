@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#000" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<title>for u bebu</title>
+<meta property="og:title" content="for u bebu" />
+<meta property="og:description" content="🌻" />
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  html, body { height: 100dvh; overscroll-behavior: none; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; cursor: pointer; touch-action: none; }
+  #intro { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #000; color: #ffd36b; font: 600 clamp(18px, 5vw, 28px) Georgia, serif;
+    letter-spacing: .05em; cursor: pointer; transition: opacity .8s; z-index: 2; text-align: center; padding: 20px; }
+  #enter { margin-top: 28px; padding: 12px 42px; font: inherit; font-size: .9em; color: #ffd36b; background: transparent;
+    border: 1px solid #ffd36b; border-radius: 30px; cursor: pointer; letter-spacing: .15em; }
+  #enter:hover { background: #ffd36b22; }
+  #intro.hide { opacity: 0; pointer-events: none; }
+  #mute { position: fixed; right: max(14px, env(safe-area-inset-right)); bottom: max(14px, env(safe-area-inset-bottom));
+    width: 44px; height: 44px; border-radius: 50%; border: 1px solid #ffd36b66; background: #0008; color: #ffd36b;
+    font-size: 20px; cursor: pointer; z-index: 3; display: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="intro"><div><div style="font-size:.8em;opacity:.85">🔊 Turn on the volume to experience</div><button id="enter">Enter</button></div></div>
+<audio id="song" src="music.mp3" preload="auto"></audio>
+<button id="mute" aria-label="Toggle music">♪</button>
+<script>
+// Sunflower garden at sunset in the "point-lines" style (companion to the kathgulap in index.html).
+// Every seed, ray petal, leaf and stem is a cloud of shaded dots. Seed heads follow the
+// golden-angle spiral, heads nod and face the light in 3D, distant plants fade into haze,
+// a wind wave travels across the garden, grass sways, and pollen drifts.
+// URL options: ?fps shows the frame rate, ?t=12 freezes time (for screenshots).
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const glow = document.createElement('canvas');
+const gctx = glow.getContext('2d');
+const QS = new URLSearchParams(location.search);
+const SHOW_FPS = QS.has('fps');
+const FIXED_T = QS.has('t') ? parseFloat(QS.get('t')) : null;
+const TAU = Math.PI * 2;
+const GOLDEN = Math.PI * (3 - Math.sqrt(5)); // 137.5 degrees
+
+// ---------- helpers ----------
+let seed = 20261203;
+function rnd() {
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const R = (a, b) => a + (b - a) * rnd();
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const smooth = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+const mix = (a, b, t) => a + (b - a) * t;
+const deg = d => d * Math.PI / 180;
+const fract = v => v - Math.floor(v);
+const hash = (k, n) => fract(Math.sin(k * 12.9898 + n * 78.233) * 43758.5453);
+
+// low evening sun from the right, slightly in front
+const LIGHT = (() => { const v = [0.55, -0.45, 0.7], l = Math.hypot(...v); return v.map(c => c / l); })();
+function lambert(nx, ny, nz) {
+  const l = Math.hypot(nx, ny, nz);
+  return Math.max(0, (nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]) / l);
+}
+
+// ---------- palette ----------
+const palette = [], paletteKey = new Map();
+function bucketOf(r, g, b) {
+  const q = v => clamp(Math.round(v / 6) * 6, 0, 255);
+  const key = (q(r) << 16) | (q(g) << 8) | q(b);
+  let i = paletteKey.get(key);
+  if (i === undefined) { i = palette.length; paletteKey.set(key, i); palette.push(`rgb(${q(r)},${q(g)},${q(b)})`); }
+  return i;
+}
+
+// ---------- motion groups ----------
+// kind 0: static. kind 1: a stem that bends in the wind (more at the top).
+// kind 2: a rigid part (head, leaf, bud) that swings around a pivot and rides on its parent stem.
+const G = { kind: [0], px: [0], py: [0], amp: [0], freq: [0], ph: [0], baseY: [0], hgt: [1], bend: [0], parent: [0] };
+function addGroup(kind, px, py, amp, freq, baseY, hgt, bend, parent) {
+  G.kind.push(kind); G.px.push(px); G.py.push(py); G.amp.push(amp); G.freq.push(freq);
+  G.ph.push(rnd() * TAU); G.baseY.push(baseY); G.hgt.push(hgt); G.bend.push(bend); G.parent.push(parent);
+  return G.kind.length - 1;
+}
+const stemGroup = (bx, by, hgt, bend) => addGroup(1, bx, by, 0, 0, by, hgt, bend, 0);
+const rigidGroup = (px, py, amp, freq, parent) => addGroup(2, px, py, amp, freq, 0, 1, 0, parent);
+
+// ---------- point store ----------
+// HAZE blends colours towards the dusk air, so distant plants recede.
+let HAZE = 0;
+const HAZE_COL = [74, 52, 46];
+const P = { tx: [], ty: [], sx: [], sy: [], delay: [], size: [], bucket: [], layer: [], ph: [], gid: [] };
+let layerCounter = 0;
+function addPoint(x, y, r, g, b, layer, sx, sy, delay, size, gid = 0) {
+  if (HAZE) { r = mix(r, HAZE_COL[0], HAZE); g = mix(g, HAZE_COL[1], HAZE); b = mix(b, HAZE_COL[2], HAZE); }
+  P.tx.push(x); P.ty.push(y); P.sx.push(sx); P.sy.push(sy);
+  P.delay.push(delay); P.size.push(size); P.bucket.push(bucketOf(r, g, b));
+  P.layer.push(layer); P.ph.push(rnd() * TAU); P.gid.push(gid);
+}
+
+// fine hairs on stems and leaf edges: [x1, y1, x2, y2, delay, gid] in 4 flicker groups
+const SEG = 6;
+const hairs = [[], [], [], []];
+function addHair(x, y, dx, dy, delay, gid = 0) {
+  hairs[(rnd() * 4) | 0].push(x, y, x + dx, y + dy, delay, gid);
+}
+
+function bez(p0, p1, p2, s) {
+  const m = 1 - s;
+  return [m * m * p0[0] + 2 * m * s * p1[0] + s * s * p2[0],
+          m * m * p0[1] + 2 * m * s * p1[1] + s * s * p2[1],
+          2 * m * (p1[0] - p0[0]) + 2 * s * (p2[0] - p1[0]),
+          2 * m * (p1[1] - p0[1]) + 2 * s * (p2[1] - p1[1])];
+}
+
+// ---------- stem (hairy, ridged tube, paler towards the top) ----------
+function tube(p0, p1, p2, w0, w1, delay, dur, gid, hairy) {
+  const layer = layerCounter++;
+  const len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) + Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+  const n = Math.floor(len * (w0 + w1) * 0.3);
+  for (let k = 0; k < n; k++) {
+    const s = rnd(), u = rnd() * 2 - 1;
+    let [x, y, dx, dy] = bez(p0, p1, p2, s);
+    const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+    const w = mix(w0, w1, s);
+    const px = x - dy * u * w, py = y + dx * u * w;
+    const nz = Math.sqrt(Math.max(0, 1 - u * u));
+    const lit = lambert(-dy * u, dx * u, nz);
+    let shade = (0.22 + 0.95 * lit) * R(0.88, 1.06);
+    if (fract(u * 2.5 + 0.3) < 0.12) shade *= 0.86;       // long ridges along the stem
+    const r = mix(70, 104, s) + R(-6, 6), g = mix(98, 140, s), b = mix(42, 58, s);
+    addPoint(px, py, r * shade, g * shade, b * shade, layer, px, py, delay + s * dur, R(2.2, 2.9), gid);
+  }
+  if (hairy) {
+    const nh = Math.floor(len * 0.3);
+    for (let k = 0; k < nh; k++) {
+      const s = rnd() * 0.9, side = rnd() < 0.5 ? -1 : 1;
+      let [x, y, dx, dy] = bez(p0, p1, p2, s);
+      const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+      const w = mix(w0, w1, s);
+      const a = Math.atan2(dx * side, -dy * side) + R(-0.9, 0.3) * side, l = R(2, 5);
+      addHair(x - dy * side * w, y + dx * side * w, Math.cos(a) * l, Math.sin(a) * l, delay + s * dur + 0.3, gid);
+    }
+  }
+}
+
+// ---------- leaf ----------
+// Heart-shaped, coarsely toothed leaf on a long petiole. It droops and curls at the tip,
+// the surface is wavy and rough, and the oldest leaves at the bottom turn yellow.
+function leaf(ax, ay, ang, L, W, delay, parent, age) {
+  const gid = rigidGroup(ax, ay, R(0.04, 0.07), R(0.9, 1.5), parent);
+  const layer = layerCounter++;
+  const ca = Math.cos(ang), sa = Math.sin(ang), pet = L * R(0.28, 0.38);
+  const droop = R(0.28, 0.45), wave = R(6, 10), wph = R(0, TAU);
+  const xf = (lx, ly) => {
+    const d = Math.max(0, lx) / (L + pet);
+    return [ax + lx * ca - ly * sa, ay + lx * sa + ly * ca + droop * L * d * d * (1 + 0.6 * d)];
+  };
+  const hw = t => W * Math.pow(Math.sin(Math.PI * (0.2 + 0.8 * Math.pow(t, 0.68))), 0.72)
+                    * (1 - 0.05 * fract(t * 24));                           // saw teeth
+  const lobe = (t, au) => L * 0.07 * au * au * Math.pow(1 - t, 3);          // heart-shaped base
+  const local = (t, u) => [pet + t * L - lobe(t, Math.abs(u)), u * hw(t)];
+
+  // petiole, a thin arching tube
+  for (let k = 0; k < pet * 3.2; k++) {
+    const t = rnd(), [x, y] = xf(t * pet, (rnd() * 2 - 1) * mix(2.8, 1.8, t));
+    const s = 0.55 + 0.45 * rnd();
+    addPoint(x, y, 84 * s, 122 * s, 48 * s, layer, ax, ay, delay + t * 0.2, 2.2, gid);
+  }
+  const yellow = age < 0.15 ? R(0.25, 0.5) : 0;
+  const n = Math.floor(L * W * 0.24);
+  for (let k = 0; k < n; k++) {
+    const t = rnd(), u = (rnd() * 2 - 1) * 0.98, au = Math.abs(u);
+    const [x, y] = xf(...local(t, u));
+    // fold along the midrib, droop, waviness -> normal -> light
+    const gx = 1.0 * t * t + 0.15, gy = 0.5 * u + 0.25 * Math.sin(t * wave + wph) * au;
+    const lit = lambert(-gx * ca + gy * sa, -gx * sa - gy * ca, 1);
+    let shade = (0.32 + 0.9 * lit) * (0.9 + 0.1 * Math.sin(t * 23 + u * 7)) * R(0.88, 1.08);
+    let r = 34, g = 84, b = 28;
+    if (fract(t * 7 - Math.pow(au, 0.8) * 1.1) < 0.06 && au < 0.9 && t > 0.06) { r = 62; g = 116; b = 42; } // side veins
+    if (Math.abs(au - 0.45 * (1 - t)) < 0.03 && t < 0.6) { r = 62; g = 116; b = 42; }                       // basal veins
+    if (au < 0.035) { r = 112; g = 150; b = 66; }                                                             // midrib
+    if (au > 0.94) { r = 26; g = 64; b = 22; shade *= 0.9; }                                                  // margin
+    if (yellow) {
+      const m = yellow * (0.6 + 0.8 * smooth(0.3, 1, Math.max(au, t)));
+      r = mix(r, 150, m); g = mix(g, 132, m); b = mix(b, 36, m);
+      if (hash(Math.floor(t * 18), Math.floor(u * 6 + 6)) < 0.08) { r = 86; g = 62; b = 24; }               // dry spots
+    }
+    const [sx, sy] = xf(pet + t * L * 0.1, 0);
+    addPoint(x, y, r * shade, g * shade, b * shade, layer, sx, sy, delay + 0.2 + t * 0.7, R(3.2, 3.8), gid);
+  }
+  // outline for a crisp toothed edge
+  for (let side = -1; side <= 1; side += 2) {
+    for (let j = 0; j < L * 1.1; j++) {
+      const t = j / (L * 1.1), [x, y] = xf(...local(t, side));
+      const s = R(0.5, 0.7);
+      addPoint(x, y, 30 * s, 72 * s, 24 * s, layer, ax, ay, delay + 0.2 + t * 0.7, 2.0, gid);
+    }
+  }
+  for (let k = 0; k < L * 0.1; k++) {
+    const t = 0.1 + 0.85 * rnd(), side = rnd() < 0.5 ? -1 : 1;
+    const [x, y] = xf(...local(t, side));
+    const a = ang + side * Math.PI / 2 + R(-0.5, 0.5), l = R(1.5, 4);
+    addHair(x, y, Math.cos(a) * l, Math.sin(a) * l, delay + 1.0, gid);
+  }
+}
+
+// ---------- orientation of a head or bud in 3D ----------
+function frame3(cx, cy, yaw, pitch) {
+  const N = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+  let E1 = [N[2], 0, -N[0]]; const l1 = Math.hypot(...E1); E1 = E1.map(c => c / l1);
+  const E2 = [N[1] * E1[2] - N[2] * E1[1], N[2] * E1[0] - N[0] * E1[2], N[0] * E1[1] - N[1] * E1[0]];
+  return {
+    proj: (u, v, h) => [cx + u * E1[0] + v * E2[0] + h * N[0], cy + u * E1[1] + v * E2[1] + h * N[1]],
+    light: (a, b, c) => lambert(a * E1[0] + b * E2[0] + c * N[0], a * E1[1] + b * E2[1] + c * N[1],
+                                a * E1[2] + b * E2[2] + c * N[2]),
+  };
+}
+
+// ---------- flower head ----------
+const HEADS = [];
+function head(cx, cy, Rd, yaw, pitch, delay, gid) {
+  const { proj, light } = frame3(cx, cy, yaw, pitch);
+  const tw = -1.4;
+  const startOf = (x, y, k) => {
+    const dx = (x - cx) * k, dy = (y - cy) * k;
+    return [cx + dx * Math.cos(tw) - dy * Math.sin(tw), cy + dx * Math.sin(tw) + dy * Math.cos(tw)];
+  };
+  const big = Rd > 55, dsz = big ? 1 : 0.8;
+  const layer = layerCounter; layerCounter += 4;
+  const np = big ? 29 : 23;
+
+  // green bracts behind the petals
+  for (let k = 0; k < np; k++) {
+    const a0 = (k + 0.25) * TAU / np + R(-0.08, 0.08), Lb = Rd * R(0.45, 0.65), Wb = Rd * TAU / np * 0.42;
+    const cnt = Math.floor(Lb * Wb * 0.8);
+    for (let c = 0; c < cnt; c++) {
+      const t = rnd(), u = rnd() * 2 - 1, hw = Wb * Math.pow(1 - t, 0.8);
+      const rad = Rd * 0.8 + t * Lb, s = u * hw;
+      const [x, y] = proj(rad * Math.cos(a0) - s * Math.sin(a0), rad * Math.sin(a0) + s * Math.cos(a0), -Rd * 0.1 - t * Rd * 0.2);
+      const sh = (0.3 + 0.6 * light(0.3 * Math.cos(a0), 0.3 * Math.sin(a0), 1)) * R(0.85, 1.1) * (Math.abs(u) < 0.08 ? 1.2 : 1);
+      const [sx, sy] = startOf(x, y, 0.1);
+      addPoint(x, y, 46 * sh, 94 * sh, 30 * sh, layer, sx, sy, delay + 0.4 + t * 0.3, 2.4 * dsz, gid);
+    }
+  }
+
+  // two rows of ray petals: the back row sits half a step round and lies in the front row's shade
+  for (let row = 0; row < 2; row++) {
+    for (let k = 0; k < np; k++) {
+      const a0 = (k + row * 0.5) * TAU / np + R(-0.06, 0.06);
+      const Lp = Rd * R(0.95, 1.25) * (row ? 0.95 : 1.06);
+      const Wp = Rd * TAU / np * R(0.48, 0.62);
+      const wilt = rnd() < 0.12;
+      const droop = R(0.06, 0.32) * (row ? 1 : 1.3) + (wilt ? 0.1 : 0);
+      const wav = R(-0.16, 0.16), twist = R(-0.5, 0.5), r0 = Rd * 0.88;
+      const tone = R(0.92, 1.05), hue = R(-14, 8);
+      const shape = t => Wp * Math.pow(Math.sin(Math.PI * (0.12 + 0.88 * Math.pow(t, 0.75))), 0.8);
+      const at = (t, u) => {
+        const a = a0 + wav * t * t, ca = Math.cos(a), sa = Math.sin(a);
+        const rad = r0 + t * Lp, s = u * shape(t);
+        const h = -droop * Lp * t * t * (wilt ? 1 + t : 1) + 0.15 * shape(t) * u * u + twist * u * shape(t) * t;
+        return { p: proj(rad * ca - s * sa, rad * sa + s * ca, h), ca, sa };
+      };
+      const colour = (t, u) => {
+        const base = smooth(0.28, 0.0, t), tip = smooth(0.7, 1, t);
+        let r = 255, g = mix(194 + hue, 128, base) + 12 * tip, b = mix(22, 6, base) + 22 * tip;
+        if (wilt && t > 0.8) { r *= 0.85; g *= 0.72; b *= 0.6; }
+        return [r * tone, g * tone, b * tone];
+      };
+      const cnt = Math.floor(Lp * Wp * 0.42);
+      const lay = layer + 1 + row;
+      for (let c = 0; c < cnt; c++) {
+        const t = rnd(), u = (rnd() * 2 - 1) * 0.92;
+        const { p: [x, y], ca, sa } = at(t, u);
+        const gr = -2 * droop * t, gs = 0.3 * u + twist * t;
+        const lit = light(-(gr * ca - gs * sa), -(gr * sa + gs * ca), 1);
+        let shade = (0.42 + 0.72 * lit) * R(0.95, 1.04);
+        if (!row) shade *= mix(0.55, 0.85, smooth(0, 0.45, t)); // shaded by the front row
+        if (fract(u * 3.5 + 3) < 0.12) shade *= 0.9;           // parallel veins
+        if (Math.abs(u) < 0.05) shade *= 0.9;                   // centre groove
+        const [r, g, b] = colour(t, u);
+        const [sx, sy] = startOf(x, y, 0.12);
+        addPoint(x, y, r * shade, g * shade, b * shade, lay, sx, sy,
+                 delay + 0.6 + t * 0.5 + row * 0.15 + k * 0.008, R(2.9, 3.4) * dsz, gid);
+      }
+      // outline points give each petal a clean silhouette
+      const no = Math.floor(Lp * 0.9);
+      for (let side = -1; side <= 1; side += 2) {
+        for (let j = 0; j < no; j++) {
+          const t = (j + 0.5) / no, { p: [x, y] } = at(t, side);
+          const [r, g, b] = colour(t, side);
+          const shade = (row ? 0.82 : 0.6) * R(0.95, 1.03);
+          const [sx, sy] = startOf(x, y, 0.12);
+          addPoint(x, y, r * shade, g * shade, b * shade, lay, sx, sy,
+                   delay + 0.6 + t * 0.5 + row * 0.15 + k * 0.008, 1.9 * dsz, gid);
+        }
+      }
+    }
+  }
+
+  // seed disk: golden-angle spiral on a shallow dome, ring of open florets with pollen
+  const c = big ? 2.2 : 1.8, n = Math.floor((Rd / c) ** 2);
+  for (let i = 0; i < n; i++) {
+    const r = c * Math.sqrt(i + 0.5), rr = r / Rd, a = i * GOLDEN;
+    const u = r * Math.cos(a), v = r * Math.sin(a), h = Rd * 0.14 * (1 - rr * rr);
+    const lit = light(0.28 * rr * Math.cos(a), 0.28 * rr * Math.sin(a), 1);
+    let col;
+    if (rr < 0.16) col = [92, 96, 38];
+    else if (rr < 0.32) { const m = smooth(0.16, 0.32, rr); col = [mix(92, 58, m), mix(96, 36, m), mix(38, 14, m)]; }
+    else if (rr < 0.74) col = hash(i, 9) < 0.28 ? [92, 58, 22] : [56, 33, 13];
+    else col = hash(i, 8) < 0.45 ? [232, 176, 40] : [168, 98, 18];
+    let shade = (0.42 + 0.75 * lit) * (0.9 + 0.1 * Math.cos(TAU * i / 21)) * R(0.9, 1.08);
+    if (rr > 0.7 && rr < 0.76) shade *= 0.75;
+    if (rr > 0.9) shade *= 0.8;   // the rim dips under the petals
+    const [x, y] = proj(u, v, h);
+    addPoint(x, y, col[0] * shade, col[1] * shade, col[2] * shade, layer + 3, cx, cy,
+             delay + rr * 0.7, c * 1.25, gid);
+  }
+  // tiny stamens standing out of the outer floret ring
+  for (let k = 0; k < Rd * 4; k++) {
+    const a = rnd() * TAU, rr = R(0.72, 0.95);
+    const [x, y] = proj(Rd * rr * Math.cos(a), Rd * rr * Math.sin(a), Rd * 0.06);
+    const s = R(0.85, 1.1);
+    addPoint(x, y, 250 * s, 205 * s, 70 * s, layer + 3, cx, cy, delay + 0.7, 1.5 * dsz, gid);
+  }
+  HEADS.push({ cx, cy, Rd, gid, haze: HAZE });
+}
+
+// ---------- closed bud: a rosette of pointed green bracts with yellow peeking out ----------
+function bud(cx, cy, Rb, yaw, pitch, delay, gid) {
+  const { proj, light } = frame3(cx, cy, yaw, pitch);
+  const layer = layerCounter; layerCounter += 4;
+  for (let k = 0; k < 15; k++) {                    // yellow petal tips behind the bracts
+    const a = (k + 0.5) * TAU / 15;
+    for (let c = 0; c < Rb * 1.2; c++) {
+      const t = rnd(), u = rnd() * 2 - 1, rad = Rb * (0.8 + 0.35 * t), s = u * Rb * 0.12 * (1 - t);
+      const [x, y] = proj(rad * Math.cos(a) - s * Math.sin(a), rad * Math.sin(a) + s * Math.cos(a), -Rb * 0.1);
+      const sh = R(0.6, 0.9);
+      addPoint(x, y, 240 * sh, 170 * sh, 20 * sh, layer, cx, cy, delay + 0.3, 2.0, gid);
+    }
+  }
+  for (let ring = 0; ring < 3; ring++) {
+    const m = 13, r0 = Rb * (1 - ring * 0.26), len = Rb * (0.75 - ring * 0.1);
+    for (let k = 0; k < m; k++) {
+      const a0 = (k + ring * 0.5) * TAU / m + R(-0.05, 0.05), Wb = r0 * TAU / m * 0.55;
+      for (let c = 0; c < len * Wb * 0.7; c++) {
+        const t = rnd(), u = rnd() * 2 - 1, rad = r0 - t * len * 0.9, s = u * Wb * Math.pow(1 - t, 0.7);
+        const rr = rad / Rb;
+        const lu = rad * Math.cos(a0) - s * Math.sin(a0), lv = rad * Math.sin(a0) + s * Math.cos(a0);
+        const [x, y] = proj(lu, lv, Rb * 0.5 * (1 - rr * rr));
+        const lit = light(rr * Math.cos(a0), rr * Math.sin(a0), 1);
+        let sh = (0.3 + 0.8 * lit) * R(0.9, 1.08) * (Math.abs(u) < 0.08 ? 1.15 : 1) * (Math.abs(u) > 0.9 ? 0.75 : 1);
+        addPoint(x, y, 52 * sh, 104 * sh, 34 * sh, layer + 1 + ring, cx, cy, delay + ring * 0.15 + t * 0.2, 2.2, gid);
+      }
+    }
+  }
+}
+
+// ---------- a whole plant ----------
+function sunflower(o) {
+  const { base, top, Rd, dim, t0 } = o;
+  HAZE = (1 - dim) * 0.6;
+  const sg = stemGroup(base[0], base[1], base[1] - top[1], o.sway);
+  const neck = [top[0] + Math.sin(o.yaw) * Rd * 0.25, top[1] + Rd * 0.35];
+  const ctrl = [mix(base[0], neck[0], 0.5) + o.lean, mix(base[1], neck[1], 0.55)];
+  tube(base, ctrl, neck, o.stemW, o.stemW * 0.7, t0, 1.2, sg, dim > 0.7);
+  const first = rnd() < 0.5 ? 1 : -1;
+  for (let i = 0; i < o.leaves; i++) {
+    const s = 0.2 + 0.52 * i / (o.leaves - 1) + R(-0.03, 0.03);
+    const [ax, ay] = bez(base, ctrl, neck, s);
+    const side = i % 2 ? first : -first;
+    const L = o.leafL * R(0.85, 1.1) * (1.15 - 0.45 * s);
+    const ang = side > 0 ? deg(R(-30, -5)) : deg(180 + R(5, 30));
+    leaf(ax, ay, ang, L, L * 0.5, t0 + 0.4 + s * 1.0, sg, i / Math.max(1, o.leaves - 1));
+  }
+  if (o.bud) {
+    const [s, dx, dy, Rb] = o.bud;
+    const [bx, by] = bez(base, ctrl, neck, s);
+    const end = [bx + dx, by + dy];
+    const bg = rigidGroup(bx, by, R(0.05, 0.08), R(1.1, 1.6), sg);
+    tube([bx, by], [bx + dx * 0.6, by + dy * 0.2], [end[0], end[1] + Rb * 0.5], o.stemW * 0.45, o.stemW * 0.35, t0 + 0.9, 0.5, bg, dim > 0.7);
+    bud(end[0], end[1], Rb, dx > 0 ? 0.5 : -0.5, 0.3, t0 + 1.4, bg);
+  }
+  const hg = rigidGroup(neck[0], neck[1], R(0.02, 0.04), R(0.7, 1.1), sg);
+  head(top[0], top[1], Rd, o.yaw, o.pitch, t0 + 1.3, hg);
+  HEADS[HEADS.length - 1].front = dim === 1;
+  HAZE = 0;
+}
+
+// ---------- compose the garden ----------
+// far field on the horizon: a dark band of foliage with tiny heads all facing the sun
+{
+  const layer = layerCounter++;
+  for (let k = 0; k < 4800; k++) {
+    const x = R(-320, 1920), y = R(748, 800) + 5 * Math.sin(x * 0.013) + 3 * Math.sin(x * 0.05);
+    const s = R(0.45, 1) * mix(0.55, 1, (y - 748) / 52);
+    addPoint(x, y, 16 * s, 26 * s, 13 * s, layer, x, y, R(0, 0.6), R(2.2, 3), 0);
+  }
+  const layer2 = layerCounter++;
+  for (let k = 0; k < 160; k++) {
+    const x = R(-300, 1900), y = R(736, 790), r = mix(3, 7.5, (y - 736) / 54);
+    HAZE = mix(0.65, 0.45, (y - 736) / 54);
+    for (let q = 0; q < r * r * 1.4; q++) {
+      const a = rnd() * TAU, rr = r * Math.sqrt(R(0.2, 1)) * 1.25;
+      const sh = R(0.75, 1);
+      addPoint(x + Math.cos(a) * rr, y + Math.sin(a) * rr * 0.8, 236 * sh, 166 * sh, 22 * sh, layer2, x, y, 0.4 + R(0, 0.6), 1.8, 0);
+    }
+    for (let q = 0; q < r * r * 0.35; q++) {
+      const a = rnd() * TAU, rr = r * 0.45 * Math.sqrt(rnd());
+      addPoint(x + Math.cos(a) * rr, y + Math.sin(a) * rr * 0.8, 58, 34, 14, layer2, x, y, 0.4, 1.8, 0);
+    }
+  }
+  HAZE = 0;
+}
+// near ground
+{
+  const layer = layerCounter++;
+  for (let k = 0; k < 9000; k++) {
+    const x = R(-320, 1920), y = 790 + 230 * Math.pow(rnd(), 0.8);
+    const d = clamp((y - 790) / 210, 0, 1), s = R(0.5, 1.05) * mix(0.4, 0.9, d);
+    const brown = rnd() < 0.3;
+    addPoint(x, y, (brown ? 50 : 24) * s, (brown ? 38 : 42) * s, (brown ? 22 : 16) * s, layer, x, y, d * 0.5, R(2.6, 3.4), 0);
+  }
+}
+
+const PLANTS = [
+  // far row: small, hazy heads filling the gaps on the horizon
+  ...[[330, 455, 0.2], [790, 470, -0.1], [1250, 445, 0.15], [-40, 480, 0.3], [1650, 460, -0.2]].map(([x, ty, yaw], i) =>
+    ({ base: [x, 800], top: [x + 8, ty + 80], Rd: 26, yaw, pitch: 0.3, dim: 0.4, leaves: 2, leafL: 48, stemW: 3, lean: 8, sway: 7, t0: 1.4 + i * 0.1 })),
+  // back row (faded by the dusk air)
+  { base: [110, 812], top: [125, 470], Rd: 36, yaw: 0.35, pitch: 0.3, dim: 0.55, leaves: 3, leafL: 66, stemW: 4, lean: -12, sway: 9, t0: 1.0 },
+  { base: [565, 812], top: [578, 432], Rd: 40, yaw: 0.25, pitch: 0.4, dim: 0.55, leaves: 3, leafL: 70, stemW: 4.5, lean: 14, sway: 10, t0: 1.2 },
+  { base: [1020, 812], top: [1012, 452], Rd: 38, yaw: 0.1, pitch: 0.25, dim: 0.55, leaves: 3, leafL: 68, stemW: 4.2, lean: -10, sway: 9, t0: 1.1 },
+  { base: [1500, 812], top: [1488, 418], Rd: 42, yaw: 0.3, pitch: 0.35, dim: 0.55, leaves: 3, leafL: 72, stemW: 4.5, lean: 12, sway: 10, t0: 1.3 },
+  // middle row
+  { base: [380, 900], top: [372, 610], Rd: 44, yaw: -0.2, pitch: 0.35, dim: 0.7, leaves: 3, leafL: 85, stemW: 5.5, lean: -14, sway: 12, t0: 1.0 },
+  { base: [1080, 905], top: [1090, 590], Rd: 46, yaw: 0.35, pitch: 0.3, dim: 0.7, leaves: 3, leafL: 88, stemW: 5.5, lean: 16, sway: 13, t0: 1.05 },
+  { base: [620, 915], top: [612, 640], Rd: 42, yaw: 0.05, pitch: 0.45, dim: 0.74, leaves: 3, leafL: 80, stemW: 5, lean: 10, sway: 12, t0: 1.1 },
+  { base: [140, 925], top: [150, 600], Rd: 50, yaw: 0.45, pitch: 0.42, dim: 0.78, leaves: 3, leafL: 95, stemW: 6, lean: 18, sway: 14, t0: 0.8,
+    bud: [0.62, 70, -40, 16] },
+  { base: [1455, 925], top: [1450, 565], Rd: 54, yaw: 0.2, pitch: 0.3, dim: 0.78, leaves: 3, leafL: 100, stemW: 6, lean: -18, sway: 14, t0: 0.9 },
+  // front row
+  { base: [330, 1010], top: [350, 300], Rd: 74, yaw: 0.45, pitch: 0.34, dim: 1, leaves: 4, leafL: 140, stemW: 9, lean: -30, sway: 22, t0: 0.6 },
+  { base: [800, 1010], top: [790, 232], Rd: 84, yaw: 0.15, pitch: 0.2, dim: 1, leaves: 5, leafL: 150, stemW: 10.5, lean: 25, sway: 18, t0: 0.3,
+    bud: [0.58, -95, -70, 24] },
+  { base: [1240, 1010], top: [1230, 330], Rd: 76, yaw: -0.25, pitch: 0.5, dim: 1, leaves: 4, leafL: 140, stemW: 9, lean: 30, sway: 24, t0: 0.8 },
+];
+// Portrait phones: stretch the stems so the front flower heads reach the middle of the screen,
+// as they do on a computer. The scene fills the width and sits on the bottom (see resize).
+{
+  const visH = innerHeight * 1600 / innerWidth;               // visible height in scene units
+  const centreY = 1010 - visH / 2;
+  const k = Math.max(1, (1010 - centreY) / (1010 - 232) * 1.12);
+  if (k > 1) PLANTS.forEach(p => { p.top[1] = p.base[1] - (p.base[1] - p.top[1]) * k; p.leafL *= Math.min(1.6, Math.sqrt(k)); });
+}
+PLANTS.forEach(sunflower);
+
+// ---------- grass blades (curves grouped by depth band and colour) ----------
+const GRASS = [], GRASS_STYLE = [];
+for (let band = 0; band < 5; band++) {
+  const d = band / 4;
+  [[1, 1], [0.75, 0.75], [1.2, 1.1], [1.35, 0.6]].forEach(([gm, rm], v) => {
+    const r = mix(14, 40, d) * (v === 3 ? 2.1 : rm), g = mix(32, 80, d) * gm, b = mix(12, 28, d);
+    GRASS.push([]);
+    GRASS_STYLE.push([`rgb(${r | 0},${g | 0},${b | 0})`, mix(0.7, 1.5, d)]);
+  });
+}
+for (let k = 0; k < 3400; k++) {
+  const y = 790 + 225 * Math.pow(rnd(), 0.7), d = clamp((y - 790) / 210, 0, 1);
+  const band = Math.min(4, (d * 5) | 0), v = rnd() < 0.12 ? 3 : (rnd() * 3) | 0;
+  GRASS[band * 4 + v].push(R(-320, 1920), y, mix(8, 56, d) * R(0.5, 1.35), R(-14, 14), rnd() * TAU, 0.2 + d * 0.8);
+}
+
+
+// ---------- pack into typed arrays, sorted by layer then colour ----------
+const N = P.tx.length;
+const order = Array.from({ length: N }, (_, i) => i)
+  .sort((a, b) => P.layer[a] - P.layer[b] || P.bucket[a] - P.bucket[b]);
+const pack = (arr, T = Float32Array) => { const o = new T(N); for (let i = 0; i < N; i++) o[i] = arr[order[i]]; return o; };
+const TX = pack(P.tx), TY = pack(P.ty), SX = pack(P.sx), SY = pack(P.sy);
+const DL = pack(P.delay), SZ = pack(P.size), PH = pack(P.ph), BK = pack(P.bucket, Uint16Array), GI = pack(P.gid, Uint16Array);
+const NG = G.kind.length;
+const GK = Uint8Array.from(G.kind), GPX = Float32Array.from(G.px), GPY = Float32Array.from(G.py);
+const GBY = Float32Array.from(G.baseY), GIH = Float32Array.from(G.hgt.map(h => 1 / h));
+const GW = new Float32Array(NG), GC = new Float32Array(NG).fill(1), GS = new Float32Array(NG), GOX = new Float32Array(NG);
+
+const DUR = 1.3;
+// ---------- WebGL dot renderer ----------
+// All dots are drawn on the graphics chip in one call. The motion maths runs per dot in the
+// vertex shader, so the CPU only updates the 52 wind/sway groups each frame.
+// Falls back to the 2D loop in frame() when WebGL is unavailable (or with ?nogl).
+let GLR = null;
+(() => {
+  if (QS.has('nogl') || NG > 100) return;
+  const gc = document.createElement('canvas');
+  const gl = gc.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: false });
+  if (!gl) return;
+  const vs = `
+    attribute vec4 a0, a1, a2, a3;           // (sx,sy,tx,ty) (delay,size,phase,group) (r,g,b,kind) (px,py,baseY,1/h)
+    uniform vec4 uG[100];                     // per group: bend, cos, sin, offsetX
+    uniform float uT, uDur, uPx;             // time, grow duration, scene units -> device pixels
+    uniform vec4 uM;                         // scene -> clip: x*uM.x+uM.z, y*uM.y+uM.w
+    varying vec4 vC;
+    void main() {
+      float p = (uT - a1.x) / uDur;
+      if (p <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
+      p = min(p, 1.0);
+      float e = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);
+      vec2 q = mix(a0.xy, a0.zw, e);
+      vec4 g = uG[int(a1.w + 0.5)];
+      if (a2.w > 0.5 && a2.w < 1.5) {
+        float v = clamp((a3.z - q.y) * a3.w, 0.0, 1.0);
+        q.x += g.x * v * v;
+      } else if (a2.w > 1.5) {
+        vec2 d = q - a3.xy;
+        q = vec2(a3.x + d.x * g.y - d.y * g.z + g.w, a3.y + d.x * g.z + d.y * g.y);
+      }
+      q += vec2(sin(uT * 2.3 + a1.z), cos(uT * 1.9 + a1.z * 1.3)) * 0.2;
+      float px = a1.y * (0.4 + 0.6 * e) * uPx;
+      float a = 1.0;
+      if (px < 1.0) { a = px * px; px = 1.0; }   // sub-pixel dots: fade instead of vanishing
+      gl_PointSize = px;
+      gl_Position = vec4(q.x * uM.x + uM.z, q.y * uM.y + uM.w, 0.0, 1.0);
+      vC = vec4(a2.rgb * a, a);
+    }`;
+  const fs = `precision mediump float; varying vec4 vC; void main() { gl_FragColor = vC; }`;
+  const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(o); return o; };
+  const prog = gl.createProgram();
+  try { gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); }
+  catch (e) { console.warn('WebGL shader failed, using 2D', e); return; }
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return;
+  gl.useProgram(prog);
+  const rgb = palette.map(c => c.slice(4, -1).split(',').map(v => v / 255));
+  const buf = new Float32Array(N * 16);
+  for (let i = 0; i < N; i++) {
+    const o = i * 16, g = GI[i], c = rgb[BK[i]];
+    buf[o] = SX[i]; buf[o + 1] = SY[i]; buf[o + 2] = TX[i]; buf[o + 3] = TY[i];
+    buf[o + 4] = DL[i]; buf[o + 5] = SZ[i]; buf[o + 6] = PH[i]; buf[o + 7] = g;
+    buf[o + 8] = c[0]; buf[o + 9] = c[1]; buf[o + 10] = c[2]; buf[o + 11] = GK[g];
+    buf[o + 12] = GPX[g]; buf[o + 13] = GPY[g]; buf[o + 14] = GBY[g]; buf[o + 15] = GIH[g];
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, buf, gl.STATIC_DRAW);
+  ['a0', 'a1', 'a2', 'a3'].forEach((n, k) => { const l = gl.getAttribLocation(prog, n);
+    gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 4, gl.FLOAT, false, 64, k * 16); });
+  const U = n => gl.getUniformLocation(prog, n);
+  const uG = U('uG'), uT = U('uT'), uDur = U('uDur'), uPx = U('uPx'), uM = U('uM');
+  const gv = new Float32Array(100 * 4);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  GLR = time => {
+    if (gc.width !== canvas.width || gc.height !== canvas.height) { gc.width = canvas.width; gc.height = canvas.height; }
+    gl.viewport(0, 0, gc.width, gc.height);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    for (let g = 0; g < NG; g++) { gv[g * 4] = GW[g]; gv[g * 4 + 1] = GC[g]; gv[g * 4 + 2] = GS[g]; gv[g * 4 + 3] = GOX[g]; }
+    gl.uniform4fv(uG, gv); gl.uniform1f(uT, time); gl.uniform1f(uDur, DUR);
+    gl.uniform1f(uPx, scale * dpr);
+    const sx = 2 * scale * dpr / gc.width, sy = -2 * scale * dpr / gc.height;
+    gl.uniform4f(uM, sx, sy, 2 * offX * dpr / gc.width - 1, 1 - 2 * offY * dpr / gc.height);
+    gl.drawArrays(gl.POINTS, 0, N);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(gc, 0, 0);
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+  };
+})();
+console.log('sunflower points:', N, 'colours:', palette.length, 'groups:', NG);
+
+// ---------- wind: a wave that travels left to right across the garden ----------
+function wind(time) {
+  const gust = Math.pow(Math.max(0, Math.sin(time * 0.21 + 0.5)), 8) * 1.6;
+  return Math.sin(time * 0.55) * 0.55 + Math.sin(time * 1.31 + 1) * 0.2 + gust;
+}
+const windAt = (time, x) => wind(time - x * 0.0011);
+function bendAt(g, y) { const v = clamp((GBY[g] - y) * GIH[g], 0, 1); return GW[g] * v * v; }
+
+function place(x, y, g) {
+  const k = GK[g];
+  if (k === 1) return [x + bendAt(g, y), y];
+  if (k === 2) {
+    const dx = x - GPX[g], dy = y - GPY[g];
+    return [GPX[g] + dx * GC[g] - dy * GS[g] + GOX[g], GPY[g] + dx * GS[g] + dy * GC[g]];
+  }
+  return [x, y];
+}
+
+// ---------- render ----------
+const SW = 1600, SY0 = 20, SH = 990;
+let W = 0, H = 0, scale = 1, offX = 0, offY = 0, dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  glow.width = Math.ceil(canvas.width / 4); glow.height = Math.ceil(canvas.height / 4);
+  scale = Math.min(W / SW, H / SH);
+  offX = (W - SW * scale) / 2;
+  // Portrait phones: show the whole scene, sitting on the bottom of the screen.
+  offY = (W < H ? H - SH * scale : (H - SH * scale) / 2) - SY0 * scale;
+}
+addEventListener('resize', resize); resize();
+// The garden is built for the screen shape at load, so rebuild it when a phone is rotated.
+const PORTRAIT0 = innerWidth < innerHeight;
+addEventListener('resize', () => { if ((innerWidth < innerHeight) !== PORTRAIT0 && !document.fullscreenElement) location.reload(); });
+
+let start = performance.now();
+canvas.addEventListener('click', () => { start = performance.now(); });
+
+// ---------- tap to start: fullscreen + music ----------
+let actx = null, master = null, musicOn = true;
+function startMusic() {
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  master = actx.createGain(); master.gain.value = 0;
+  master.gain.linearRampToValueAtTime(0.5, actx.currentTime + 3);
+  const delay = actx.createDelay(); delay.delayTime.value = 0.45;
+  const fb = actx.createGain(); fb.gain.value = 0.35;
+  delay.connect(fb); fb.connect(delay); delay.connect(master);
+  master.connect(actx.destination);
+  const note = (f, t, len, vol, type) => {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + Math.min(0.05, len / 4));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+    o.connect(g); g.connect(master); g.connect(delay); o.start(t); o.stop(t + len + 0.1);
+  };
+  // Warm sunset progression (C major pentatonic melody over slow pads).
+  const chords = [[130.81,196,261.63,329.63],[110,164.81,220,261.63],[87.31,174.61,220,261.63],[98,146.83,196,246.94]];
+  const scaleHz = [523.25,587.33,659.25,783.99,880,1046.5];
+  const bar = 4; let next = actx.currentTime + 0.1, i = 0;
+  (function schedule() {
+    while (next < actx.currentTime + 2 * bar) {
+      chords[i % 4].forEach(f => note(f, next, bar + 1.5, 0.05, 'sine'));
+      for (let k = 0; k < 8; k++) if (Math.random() < 0.6)
+        note(scaleHz[(Math.random() * scaleHz.length) | 0], next + k * bar / 8, 1.6, 0.06, 'triangle');
+      next += bar; i++;
+    }
+    setTimeout(schedule, 1000);
+  })();
+}
+const intro = document.getElementById('intro'), muteBtn = document.getElementById('mute');
+// Music: music.mp3, from the start, looped.
+const SONG_START = 0, song = document.getElementById('song');
+let useSong = false;
+song.addEventListener('ended', () => { song.currentTime = SONG_START; song.play(); });
+document.getElementById('enter').addEventListener('click', () => {
+  const el = document.documentElement;
+  const fs = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (fs) try { const p = fs.call(el, { navigationUI: 'hide' }); p && p.catch(() => {}); } catch (e) {}
+  song.currentTime = SONG_START; song.volume = 0.85;
+  song.play().then(() => { useSong = true; }).catch(() => {
+    // Only ever play music.mp3: if the browser blocks it, retry on the next tap.
+    addEventListener('pointerdown', () => song.play().then(() => { useSong = true; }).catch(() => {}), { once: true });
+  });
+  intro.classList.add('hide'); muteBtn.style.display = 'block';
+  start = performance.now();
+});
+muteBtn.addEventListener('click', () => {
+  musicOn = !musicOn; muteBtn.textContent = musicOn ? '♪' : '🔇';
+  musicOn ? song.play() : song.pause();
+});
+
+const ease = p => 1 - Math.pow(1 - p, 3);
+
+function drawLines(groups, time, baseAlpha, width, rgb) {
+  ctx.lineWidth = width;
+  for (let q = 0; q < 4; q++) {
+    const segs = groups[q];
+    const a = baseAlpha * (0.8 + 0.2 * Math.sin(time * 2.1 + q * 1.7));
+    ctx.strokeStyle = `rgba(${rgb},${a.toFixed(3)})`;
+    ctx.beginPath();
+    for (let i = 0; i < segs.length; i += SEG) {
+      if (time < segs[i + 4]) continue;
+      const g = segs[i + 5];
+      const [x1, y1] = place(segs[i], segs[i + 1], g);
+      const [x2, y2] = place(segs[i + 2], segs[i + 3], g);
+      ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+    }
+    ctx.stroke();
+  }
+}
+
+// sunset sky: deep blue overhead, warm glow at the horizon, the sun just above the far field
+const SUN = [1380, 772];
+const STARS = Array.from({ length: 140 }, () => [R(-300, 1900), R(-200, 220), R(0.8, 1.8), R(0, TAU)]);
+function drawSky(time) {
+  const sky = ctx.createLinearGradient(0, -200, 0, 800);
+  sky.addColorStop(0, '#03050d'); sky.addColorStop(0.4, '#0b1226'); sky.addColorStop(0.68, '#271c2a');
+  sky.addColorStop(0.88, '#6a3a22'); sky.addColorStop(1, '#a8582a');
+  ctx.fillStyle = sky; ctx.fillRect(-3000, -3000, 8000, 3800);
+  const halo = ctx.createRadialGradient(SUN[0], SUN[1], 0, SUN[0], SUN[1], 700);
+  halo.addColorStop(0, 'rgba(255,200,120,0.55)'); halo.addColorStop(0.12, 'rgba(255,150,70,0.25)');
+  halo.addColorStop(0.45, 'rgba(200,90,40,0.08)'); halo.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = halo; ctx.fillRect(SUN[0] - 700, SUN[1] - 700, 1400, 1400);
+  ctx.fillStyle = 'rgba(255,236,190,0.95)';
+  ctx.beginPath(); ctx.arc(SUN[0], SUN[1], 22, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#050604'; ctx.fillRect(-3000, 795, 8000, 3000);
+  const fade = clamp(time / 2, 0, 1);
+  ctx.fillStyle = '#dfe6ff';
+  for (const [x, y, s, ph] of STARS) {
+    ctx.globalAlpha = fade * (0.1 + 0.3 * (0.5 + 0.5 * Math.sin(time * 1.3 + ph * 5))) * clamp((260 - y) / 200, 0, 1);
+    ctx.fillRect(x, y, s, s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawGrass(time) {
+  for (let q = 0; q < GRASS.length; q++) {
+    const arr = GRASS[q];
+    ctx.strokeStyle = GRASS_STYLE[q][0];
+    ctx.lineWidth = GRASS_STYLE[q][1];
+    ctx.beginPath();
+    for (let i = 0; i < arr.length; i += 6) {
+      const grow = clamp((time - arr[i + 5]) / 1.2, 0, 1);
+      if (grow <= 0) continue;
+      const x = arr[i], y = arr[i + 1], h = arr[i + 2] * ease(grow), lean = arr[i + 3];
+      const sway = (windAt(time, x) * 0.35 + 0.12 * Math.sin(time * 1.7 + arr[i + 4])) * h * 0.6;
+      const tx = x + lean + sway, ty = y - h + Math.abs(sway) * 0.2;
+      ctx.moveTo(x, y);
+      ctx.quadraticCurveTo(x + lean * 0.3 + sway * 0.2, y - h * 0.55, tx, ty);
+    }
+    ctx.stroke();
+  }
+}
+
+
+// pollen and dust lit by the low sun
+const MOTES = Array.from({ length: 180 }, () => [R(-100, 1700), R(80, 980), R(4, 12), R(0, TAU), R(0.8, 1.8)]);
+function drawMotes(time) {
+  if (time < 3) return;
+  const fade = clamp((time - 3) / 2, 0, 1);
+  ctx.fillStyle = '#ffd98a';
+  for (const [x0, y0, sp, ph, s] of MOTES) {
+    const y = 80 + ((((y0 - 80 - time * sp) % 920) + 920) % 920);
+    const x = x0 + Math.sin(time * 0.5 + ph) * 25 + windAt(time, x0) * 15;
+    ctx.globalAlpha = fade * (0.15 + 0.3 * (0.5 + 0.5 * Math.sin(time * 2.2 + ph * 3)));
+    ctx.fillRect(x, y, s, s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function frame(now) {
+  const time = FIXED_T ?? (now - start) / 1000;
+
+  // per-group motion for this frame (parents always come before children)
+  for (let g = 1; g < NG; g++) {
+    const wg = windAt(time, GPX[g]);
+    if (GK[g] === 1) GW[g] = wg * G.bend[g];
+    else {
+      const th = G.amp[g] * (Math.sin(time * G.freq[g] + G.ph[g]) + 0.7 * wg);
+      GC[g] = Math.cos(th); GS[g] = Math.sin(th);
+      GOX[g] = bendAt(G.parent[g], GPY[g]);
+    }
+  }
+
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+  ctx.globalCompositeOperation = 'source-over';
+  drawSky(time);
+
+  let cur = -1;
+  if (GLR) GLR(time);
+  else for (let i = 0; i < N; i++) {
+    let p = (time - DL[i]) / DUR;
+    if (p <= 0) continue;
+    if (p > 1) p = 1;
+    const e = ease(p);
+    const b = BK[i];
+    if (b !== cur) { ctx.fillStyle = palette[b]; cur = b; }
+    let x = SX[i] + (TX[i] - SX[i]) * e, y = SY[i] + (TY[i] - SY[i]) * e;
+    const g = GI[i], k = GK[g];
+    if (k === 1) {
+      let v = (GBY[g] - y) * GIH[g]; v = v < 0 ? 0 : v > 1 ? 1 : v;
+      x += GW[g] * v * v;
+    } else if (k === 2) {
+      const dx = x - GPX[g], dy = y - GPY[g];
+      x = GPX[g] + dx * GC[g] - dy * GS[g] + GOX[g];
+      y = GPY[g] + dx * GS[g] + dy * GC[g];
+    }
+    const ph = PH[i];
+    x += Math.sin(time * 2.3 + ph) * 0.2;
+    y += Math.cos(time * 1.9 + ph * 1.3) * 0.2;
+    const s = SZ[i] * (0.4 + 0.6 * e);
+    ctx.fillRect(x - s / 2, y - s / 2, s, s);
+  }
+
+  drawLines(hairs, time, 0.28, 0.5, '214,222,190');
+  drawGrass(time);
+  drawMotes(time);
+
+  // soft bloom: blurred quarter-size copy screened on top
+  if ((glowTick = (glowTick + 1) % 2) === 0 || FIXED_T !== null) {   // refresh the glow every 2nd frame
+    gctx.clearRect(0, 0, glow.width, glow.height);
+    gctx.filter = 'blur(3px)';
+    gctx.drawImage(canvas, 0, 0, glow.width, glow.height);
+    gctx.filter = 'none';
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = 0.22;
+  ctx.drawImage(glow, 0, 0, canvas.width, canvas.height);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  if (SHOW_FPS) {
+    fpsAvg = fpsAvg * 0.95 + (now - lastNow) * 0.05; lastNow = now;
+    ctx.fillStyle = '#888'; ctx.font = `${12 * dpr}px monospace`;
+    ctx.fillText(`${(1000 / fpsAvg).toFixed(0)} fps · ${N} pts`, 10 * dpr, 20 * dpr);
+  }
+  requestAnimationFrame(frame);
+}
+let glowTick = 0;
+let fpsAvg = 16, lastNow = performance.now();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
